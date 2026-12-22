@@ -1,0 +1,19 @@
+[build-system]
+requires = ["setuptools>=65"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "git-autosweep"
+version = "0.1.0.dev0"
+description = "Preview local Git branch and worktree cleanup across repositories"
+readme = "README.md"
+requires-python = ">=3.11"
+
+[project.scripts]
+git-autosweep = "autosweep.cli:main"
+
+[tool.setuptools]
+packages = ["autosweep"]
+
+[tool.ruff]
+line-length = 100
