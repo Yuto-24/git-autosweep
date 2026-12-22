@@ -30,6 +30,7 @@ MESSAGES = {
     "usage_unknown": ("Cannot verify usage", "使用状況を確認できません"),
     "busy": ("In use", "使用中"),
     "operation": ("Git operation in progress", "Git 操作中"),
+    "filter": ("Git filter in use", "Git フィルター使用中"),
     "index": ("Special index state", "インデックスの確認が必要"),
     "dirty": ("Local changes", "未保存の変更あり"),
     "files": ("Files outside Git", "Git 管理外のファイルあり"),

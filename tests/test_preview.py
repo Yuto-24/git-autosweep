@@ -29,6 +29,14 @@ class TestPreview(Sandbox):
         branch = next(i for i in entries if i.branch == "test" and not i.path)
         return tree, branch
 
+    def test_configured_filters_protect_only_affected_checkouts(self):
+        # Test both an unused filter and a matching file without executing it.
+        self.git("config", "filter.lfs.process", "touch filter-was-started")
+        self.assertEqual(self.report()[0].action, "automatic")
+        (self.tree / ".gitattributes").write_text("tracked filter=lfs\n")
+        self.assertEqual(self.report()[0].reason, "filter")
+        self.assertFalse((self.tree / "filter-was-started").exists())
+
     def test_clean_and_in_use(self):
         tree, branch = self.report()
         self.assertEqual((tree.action, branch.action), ("automatic", "automatic"))

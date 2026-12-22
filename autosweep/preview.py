@@ -42,18 +42,28 @@ def busy_paths() -> set[Path]:
 
 
 def inspect_files(path: Path, tip: str):
-    # A clean filter can be an arbitrary command. Never launch one during
-    # discovery. Keep the checkout if a configured filter could be required.
+    # A configured clean filter (including system-wide LFS) may be unused.
+    # Disable commands during status and keep files with assigned filters.
     filters = git(
         path,
         "config",
+        "--null",
         "--name-only",
         "--get-regexp",
         r"^filter\..*\.(clean|process)$",
         allowed=(0, 1),
     )
+    overrides = []
+    for key in filters.rstrip("\0").split("\0") if filters else []:
+        overrides.extend(["-c", key + "="])
     if filters:
-        raise InspectionError("custom filters")
+        names = git(path, "ls-files", "-z")
+        attrs = git(path, "check-attr", "-z", "--stdin", "filter", data=os.fsencode(names))
+        values = attrs.rstrip("\0").split("\0")[2::3]
+        if len(values) != names.count("\0") or any(
+            v not in ("unspecified", "unset") for v in values
+        ):
+            return keep("filter"), ()
     tracked = git(path, "ls-files", "--stage", "-v", "-z")
     if tracked:
         entries = tracked.rstrip("\0").split("\0")
@@ -61,6 +71,7 @@ def inspect_files(path: Path, tip: str):
             return keep("index"), ()
     status = git(
         path,
+        *overrides,
         "status",
         "--porcelain=v1",
         "-z",

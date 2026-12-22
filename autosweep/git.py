@@ -41,8 +41,12 @@ class Remote:
         )
 
 
-def git(root: Path, *args: str, allowed=(0,)) -> str:
-    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+def git(root: Path, *args: str, allowed=(0,), data: bytes = b"") -> str:
+    env = {
+        k: v
+        for k, v in os.environ.items()
+        if not k.startswith("GIT_") or k == "GIT_CONFIG_NOSYSTEM"
+    }
     env.update(
         GIT_TERMINAL_PROMPT="0",
         GIT_NO_LAZY_FETCH="1",
@@ -67,7 +71,7 @@ def git(root: Path, *args: str, allowed=(0,)) -> str:
             ],
             cwd=root,
             env=env,
-            stdin=subprocess.DEVNULL,
+            input=data,
             capture_output=True,
             timeout=30,
         )
