@@ -22,15 +22,21 @@ class Storage:
                 subprocess.check_output(command, timeout=20, stderr=subprocess.DEVNULL)
             )
 
-        filesystems = query("findmnt", "-J", "-l", "-o", "TARGET,FSTYPE,MAJ:MIN,FSROOT,FS-OPTIONS")[
-            "filesystems"
-        ]
-        disks = query("lsblk", "-J", "-o", "NAME,MAJ:MIN,RM,TRAN,HOTPLUG,TYPE")["blockdevices"]
+        filesystems = query(
+            "findmnt",
+            "-J",
+            "-l",
+            "--nofsroot",
+            "-o",
+            "TARGET,FSTYPE,MAJ:MIN,FSROOT,FS-OPTIONS,SOURCE",
+        )["filesystems"]
+        disks = query("lsblk", "-J", "-o", "NAME,PATH,MAJ:MIN,RM,TRAN,HOTPLUG,TYPE")["blockdevices"]
         return cls.classify(filesystems, disks)
 
     @classmethod
     def classify(cls, filesystems, disks):
         internal, reject = set(), set()
+        sources = {}
 
         def visit(node, external=False):
             external = (
@@ -41,6 +47,8 @@ class Storage:
                 or node["type"] in ("loop", "rom")
             )
             (reject if external else internal).add(node["maj:min"])
+            if node.get("path"):
+                sources[os.path.realpath(node["path"])] = node["maj:min"]
             for child in node.get("children", []):
                 visit(child, external)
 
@@ -53,6 +61,12 @@ class Storage:
             if fs["fstype"] in ("9p", "drvfs", "nfs", "nfs4", "cifs", "smb3", "autofs"):
                 continue
             device, root = fs["maj:min"], fs["fsroot"]
+            # Btrfs can report an anonymous 0:N mount ID. Match its source
+            # to the block device before checking exclusions or duplicates.
+            if fs["fstype"] == "btrfs" and device.startswith("0:"):
+                source = fs.get("source") or ""
+                if source.startswith("/dev/"):
+                    device = sources.get(os.path.realpath(source), device)
             # A Btrfs subvolume has its own root. A bind of a directory
             # inside it has a different FSROOT from the mounted subvolume.
             if path != Path("/"):

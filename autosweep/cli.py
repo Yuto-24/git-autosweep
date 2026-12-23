@@ -132,8 +132,10 @@ def configure(args, cfg, now):
     else:
         kind = args.kind
         value = canonical(args.value) if kind in PATHS else args.value
-        if kind == "clone" and (args.command == "protect" or (Path(value) / ".git").exists()):
-            value = str(Repository.open(Path(value)).path)
+        if kind == "clone":
+            saved = any(r.kind == kind and r.value == value for r in cfg.rules)
+            if args.command == "protect" or (not saved and (Path(value) / ".git").exists()):
+                value = str(Repository.open(Path(value)).path)
         cfg.rules = [r for r in cfg.rules if (r.kind, r.value) != (kind, value)]
         if args.command == "protect":
             if args.days is not None and args.days < 1:

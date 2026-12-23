@@ -154,3 +154,46 @@ class TestDiscovery(Sandbox):
         storage = Storage.classify(mounts, disks)
         self.assertEqual(storage.roots("all"), [Path("/"), Path("/home")])
         self.assertTrue(storage.contains(Path("/home/user/repo")))
+
+    def test_unprotect_saved_clone_with_broken_head(self):
+        self.assertEqual(main(["protect", "clone", str(self.repo)]), 0)
+        head = self.repo / ".git" / "HEAD"
+        head.rename(head.with_name("HEAD.broken"))
+        self.assertEqual(main(["unprotect", "clone", str(self.repo)]), 0)
+        self.assertFalse(Settings.load().protected("clone", str(self.repo), 1))
+
+    def test_anonymous_btrfs_devices_in_both_discovery_modes(self):
+        disks = [
+            {
+                "path": f"/dev/{disk}",
+                "maj:min": number,
+                "rm": False,
+                "hotplug": False,
+                "type": "disk",
+                "tran": transport,
+            }
+            for disk, number, transport in (("vda", "252:0", None), ("vdb", "252:16", "usb"))
+        ]
+        home = self.repo.parent
+        mounts = [
+            {
+                "target": str(path),
+                "maj:min": number,
+                "fstype": "btrfs",
+                "fsroot": "/@home",
+                "source": source,
+                "fs-options": "rw,subvol=/@home",
+            }
+            for path, number, source in (
+                (home, "0:41", "/dev/vda"),
+                (self.home / "duplicate", "0:42", "/dev/vda"),
+                (self.home / "external", "0:43", "/dev/vdb"),
+                (self.home / "unknown", "0:44", "/dev/unknown"),
+            )
+        ]
+        storage = Storage.classify(mounts, disks)
+        self.assertEqual(storage.roots("all"), [home])
+        for cfg in (Settings(mode="auto"), Settings(mode="directories", paths=[str(home)])):
+            with self.subTest(mode=cfg.mode):
+                found = list(discover(cfg, 1, storage))
+                self.assertEqual([(f.path, f.state) for f in found], [(self.repo, "managed")])
