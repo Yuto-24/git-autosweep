@@ -132,6 +132,8 @@ def configure(args, cfg, now):
     else:
         kind = args.kind
         value = canonical(args.value) if kind in PATHS else args.value
+        if kind == "clone" and (args.command == "protect" or (Path(value) / ".git").exists()):
+            value = str(Repository.open(Path(value)).path)
         cfg.rules = [r for r in cfg.rules if (r.kind, r.value) != (kind, value)]
         if args.command == "protect":
             if args.days is not None and args.days < 1:
@@ -161,7 +163,10 @@ def preview(cfg, now, online, machine, ja):
             except (InspectionError, OSError, ValueError):
                 report["status"] = "incomplete"
         status = report["status"]
-        if status not in ("managed", "pending", "excluded", "github_offline"):
+        if status not in ("managed", "pending", "excluded", "github_offline") or any(
+            item["reason"] in ("unavailable", "incomplete", "usage_unknown")
+            for item in report["items"]
+        ):
             failed = True
         if machine:
             print(json.dumps(report, sort_keys=True))

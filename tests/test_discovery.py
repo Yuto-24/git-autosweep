@@ -117,3 +117,40 @@ class TestDiscovery(Sandbox):
         (config_dir() / "shared.json").write_text('{"rules": {"invalid": true}}')
         with self.assertRaises(ValueError):
             Settings.load()
+
+    def test_clone_rules_resolve_linked_checkout_only(self):
+        linked = self.home / "review"
+        self.git("worktree", "add", "-qb", "review", str(linked))
+        main(["setup", "explicit", str(self.repo)])
+        for kind in ("worktree", "directory"):
+            main(["protect", kind, str(linked)])
+            self.assertTrue(Settings.load().protected(kind, str(linked), 1))
+            self.assertFalse(Settings.load().protected(kind, str(self.repo), 1))
+        for source, other in ((linked, self.repo), (self.repo, linked)):
+            self.assertEqual(main(["protect", "clone", str(source)]), 0)
+            self.assertEqual(next(discover(Settings.load(), 1)).state, "excluded")
+            self.assertEqual(main(["unprotect", "clone", str(other)]), 0)
+            self.assertEqual(next(discover(Settings.load(), 1)).state, "managed")
+
+    def test_local_btrfs_subvolumes_and_bind_mounts(self):
+        disks = [
+            {"maj:min": dev, "rm": False, "hotplug": False, "type": "disk", "tran": tran}
+            for dev, tran in (("8:0", None), ("8:1", "usb"), ("8:2", None))
+        ]
+        mounts = [
+            {"target": "/", "maj:min": "8:0", "fstype": "btrfs", "fsroot": "/@"},
+            {"target": "/home", "maj:min": "8:0", "fstype": "btrfs", "fsroot": "/@home"},
+            {"target": "/mnt/alias", "maj:min": "8:0", "fstype": "btrfs", "fsroot": "/@home"},
+            {
+                "target": "/mnt/bind",
+                "maj:min": "8:0",
+                "fstype": "btrfs",
+                "fsroot": "/@home/project",
+                "fs-options": "rw,subvol=/@home",
+            },
+            {"target": "/usb", "maj:min": "8:1", "fstype": "btrfs", "fsroot": "/@data"},
+            {"target": "/bind", "maj:min": "8:2", "fstype": "ext4", "fsroot": "/project"},
+        ]
+        storage = Storage.classify(mounts, disks)
+        self.assertEqual(storage.roots("all"), [Path("/"), Path("/home")])
+        self.assertTrue(storage.contains(Path("/home/user/repo")))

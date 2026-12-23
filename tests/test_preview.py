@@ -1,6 +1,8 @@
 import io
 import json
 import os
+import shutil
+import subprocess
 import time
 from contextlib import redirect_stdout
 from pathlib import Path
@@ -9,10 +11,10 @@ from unittest.mock import patch
 from autosweep.cli import main
 from autosweep.git import Repository
 from autosweep.policy import Policy
-from autosweep.preview import items
+from autosweep.preview import busy_paths, items
 from autosweep.settings import Rule, Settings
 
-from .common import DAY, START, Sandbox, run
+from .common import DAY, START, Sandbox, create, run
 
 
 class TestPreview(Sandbox):
@@ -104,3 +106,81 @@ class TestPreview(Sandbox):
         self.assertEqual(refs, self.git("show-ref"))
         self.assertEqual(before, self.git("worktree", "list", "--porcelain"))
         self.assertEqual(index.read_bytes(), snapshot)
+
+    def test_incomplete_item_returns_failure_and_continues(self):
+        second = create(self.home / "second")
+        main(["setup", "explicit", str(self.repo), str(second)])
+        for reason in ("incomplete", "usage_unknown", "unavailable"):
+            if reason == "unavailable":
+                self.tree.rename(self.home / "missing")
+            with (
+                self.subTest(reason=reason),
+                patch("autosweep.cli.busy_paths", return_value=set()) as busy,
+                patch("autosweep.preview.inspect_files", return_value=(None, ())) as inspect,
+                redirect_stdout(io.StringIO()) as out,
+            ):
+                if reason == "usage_unknown":
+                    busy.side_effect = OSError
+                elif reason == "incomplete":
+                    inspect.side_effect = OSError
+                code = main(["preview", "--json"])
+                first, last = map(json.loads, out.getvalue().splitlines())
+                self.assertEqual(first["status"], "managed")
+                self.assertEqual(last["path"], str(second))
+                self.assertIn(
+                    ("keep", reason), [(i["action"], i["reason"]) for i in first["items"]]
+                )
+                self.assertEqual(code, 1)
+
+    def test_running_executable_outside_cwd(self):
+        server = self.tree / "server"
+        shutil.copy2(shutil.which("sleep"), server)
+        run(self.tree, "add", "server")
+        run(self.tree, "commit", "-qm", "tracked executable")
+        self.git("merge", "--no-ff", "-qm", "merge", "test")
+        self.assertEqual(self.report()[0].action, "automatic")
+        with subprocess.Popen([server, "60"], cwd=self.home) as process:
+            try:
+                proc = Path("/proc") / str(process.pid)
+                with patch.object(Path, "iterdir", autospec=True, side_effect=self.proc_only(proc)):
+                    busy = busy_paths()
+                tree, branch = self.report(busy)
+                self.assertEqual(tree.reason, "busy")
+                self.assertEqual(branch.action, "keep")
+            finally:
+                process.terminate()
+
+    @staticmethod
+    def proc_only(proc):
+        iterdir = Path.iterdir
+        return lambda path: iter([proc]) if path == Path("/proc") else iterdir(path)
+
+    def reserve(self, name):
+        run(self.tree, "switch", "--detach", "-q")
+        admin = Path(run(self.tree, "rev-parse", "--absolute-git-dir"))
+        (admin / "rebase-merge").mkdir()
+        (admin / "rebase-merge/head-name").write_text(f"refs/heads/{name}\n")
+
+    def test_missing_detached_checkout_cannot_release_reserved_branch(self):
+        self.reserve("test")
+        self.tree.rename(self.home / "missing")
+        tree, branch = self.report()
+        self.assertEqual(tree.reason, "unavailable")
+        self.assertEqual(branch.action, "keep")
+
+    def test_rebase_reservation_preserves_unicode_space(self):
+        name = "test\u3000"
+        self.git("branch", name)
+        self.reserve(name)
+        repo = Repository.open(self.repo)
+        rows = list(items(repo, self.policy(), set()))
+        reasons = {i.branch: i.reason for i in rows if not i.path}
+        self.assertEqual(reasons[name], "operation")
+        self.assertEqual(reasons["test"], "unused")
+
+    def test_branch_rename_during_scan(self):
+        repo = Repository.open(self.repo)
+        run(self.tree, "branch", "-m", "renamed")
+        rows = list(items(repo, self.policy(), set()))
+        self.assertNotIn("test", [r.branch for r in rows if not r.path])
+        self.assertEqual(next(r for r in rows if r.path == str(self.tree)).reason, "incomplete")

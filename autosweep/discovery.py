@@ -22,7 +22,7 @@ class Storage:
                 subprocess.check_output(command, timeout=20, stderr=subprocess.DEVNULL)
             )
 
-        filesystems = query("findmnt", "-J", "-l", "-o", "TARGET,FSTYPE,MAJ:MIN,FSROOT")[
+        filesystems = query("findmnt", "-J", "-l", "-o", "TARGET,FSTYPE,MAJ:MIN,FSROOT,FS-OPTIONS")[
             "filesystems"
         ]
         disks = query("lsblk", "-J", "-o", "NAME,MAJ:MIN,RM,TRAN,HOTPLUG,TYPE")["blockdevices"]
@@ -52,10 +52,22 @@ class Storage:
             mounts.add(path)
             if fs["fstype"] in ("9p", "drvfs", "nfs", "nfs4", "cifs", "smb3", "autofs"):
                 continue
-            if path == Path("/") or (fs["maj:min"] in internal - reject and fs["fsroot"] == "/"):
-                if fs["maj:min"] not in devices:
-                    local.add(path)
-                    devices.add(fs["maj:min"])
+            device, root = fs["maj:min"], fs["fsroot"]
+            # A Btrfs subvolume has its own root. A bind of a directory
+            # inside it has a different FSROOT from the mounted subvolume.
+            if path != Path("/"):
+                if device not in internal or device in reject:
+                    continue
+                if root != "/":
+                    if fs["fstype"] != "btrfs":
+                        continue
+                    options = (fs.get("fs-options") or "").split(",")
+                    if any(o.startswith("subvol=") and o != f"subvol={root}" for o in options):
+                        continue
+            key = (device, root)
+            if key not in devices:
+                local.add(path)
+                devices.add(key)
         return cls(mounts, local)
 
     def roots(self, category):

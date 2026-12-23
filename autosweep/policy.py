@@ -59,23 +59,20 @@ def ancestor(path, older, newer):
     return git(path, "merge-base", older, newer, allowed=(0, 1)) == older
 
 
-def protected_name(name):
-    return any(fnmatchcase(name, pattern) for pattern in PROTECTED)
-
-
 class Policy:
     def __init__(self, repo: Repository, cfg: Settings, now: int, online=False):
         self.cfg, self.now, self.path = cfg, now, repo.path
         self.branches = refs(repo.path, "refs/heads")
         self.targets = {
-            name: tip for name, (tip, _) in self.branches.items() if protected_name(name)
+            name: tip for name, (tip, _) in self.branches.items() if self.protected_name(name)
         }
         self.default = next((n for n in ("main", "master", "trunk") if n in self.branches), None)
         self.hub = None
         self.remote = None
+        self.remote_default = None
         self.problem = None
         self._merges = {}
-        self._fast_forwards = {}
+        self._reflogs = {}
         if repo.remotes:
             if len(repo.remotes) != 1:
                 self.problem = "multiple_remotes"
@@ -94,7 +91,7 @@ class Policy:
                 self.targets = {
                     name: tip
                     for name, tip in self.hub.heads.items()
-                    if name in self.hub.protected or protected_name(name)
+                    if name in self.hub.protected or self.protected_name(name)
                 }
                 for name, tip in self.targets.items():
                     local = "refs/remotes/" + self.remote.name + "/" + name
@@ -108,6 +105,7 @@ class Policy:
                 value = git(repo.path, "symbolic-ref", "--quiet", ref, allowed=(0, 1))
                 if value.startswith(ref[:-4]):
                     self.default = value[len(ref[:-4]) :]
+                    self.remote_default = value
                     self.targets[self.default] = git(repo.path, "rev-parse", "--verify", ref)
         if not self.default:
             self.problem = "unknown_base"
@@ -117,12 +115,13 @@ class Policy:
     def due(self, since, rule):
         return 0 < since <= self.now - self.cfg.days[rule] * 86400
 
-    def protected(self, branch):
-        return (
-            protected_name(branch)
-            or branch in self.targets
-            or self.cfg.protected("branch", branch, self.now)
+    def protected_name(self, branch):
+        return any(fnmatchcase(branch, pattern) for pattern in PROTECTED) or self.cfg.protected(
+            "branch", branch, self.now
         )
+
+    def protected(self, branch):
+        return branch in self.targets or self.protected_name(branch)
 
     def classify(self, name):
         if self.protected(name):
@@ -180,32 +179,44 @@ class Policy:
             return auto("undone") if self.due(last, "undone") else keep("grace")
         return review("inactive") if self.due(last, "inactive") else keep("unique")
 
+    def _target_reflog(self, name):
+        ref = f"refs/heads/{name}"
+        if self.hub:
+            ref = f"refs/remotes/{self.remote.name}/{name}"
+        elif self.remote_default and name == self.default:
+            ref = self.remote_default
+        if ref not in self._reflogs:
+            log = git(self.path, "reflog", "show", "--date=unix", "--format=%H%x00%gD%x00%gs", ref)
+            self._reflogs[ref] = [row.split("\0", 2) for row in log.splitlines()]
+        return self._reflogs[ref]
+
     def integration(self, tip):
-        # First-parent merges prove when a side parent entered the target.
-        # For a fast-forward, only use a dated target reflog entry.
         for name, target in self.targets.items():
+            if not ancestor(self.path, tip, target):
+                continue
+            entries = self._target_reflog(name)
+            if not entries or entries[0][0] != target:
+                continue
+
+            # A merge commit proves ancestry, not when this ref acquired it.
+            # Walk back to the most recent transition from absent to present.
+            descendants = git(self.path, "rev-list", "--ancestry-path", f"{tip}..{target}")
+            contains = {tip, *descendants.splitlines()}
+            oid, selector, message = entries[0]
+            for previous in entries[1:]:
+                if previous[0] not in contains:
+                    break
+                oid, selector, message = previous
+            else:
+                if not message.startswith("branch: Created from "):
+                    continue  # Truncated history cannot establish the transition.
+
             if target not in self._merges:
-                history = git(
-                    self.path, "log", "--first-parent", "--merges", "--format=%ct %P", target
-                )
-                merged = {}
-                for row in history.splitlines():
-                    stamp, _, *parents = row.split()
-                    for parent in parents:
-                        merged.setdefault(parent, int(stamp))
-                self._merges[target] = merged
-            if tip in self._merges[target]:
-                return self._merges[target][tip]
-            ref = f"refs/remotes/{self.remote.name}/{name}" if self.hub else f"refs/heads/{name}"
-            if ref not in self._fast_forwards:
-                log = git(self.path, "reflog", "show", "--date=unix", "--format=%H %gD %gs", ref)
-                self._fast_forwards[ref] = {}
-                for line in log.splitlines():
-                    oid, selector, message = line.split(" ", 2)
-                    if message.startswith("merge ") and message.endswith(": Fast-forward"):
-                        self._fast_forwards[ref].setdefault(
-                            oid, int(selector.rsplit("@{", 1)[1][:-1])
-                        )
-            if tip in self._fast_forwards[ref] and ancestor(self.path, tip, target):
-                return self._fast_forwards[ref][tip]
+                history = git(self.path, "log", "--first-parent", "--merges", "--format=%P", target)
+                self._merges[target] = {p for row in history.splitlines() for p in row.split()[1:]}
+            fast_forward = (
+                oid == tip and message.startswith("merge ") and message.endswith(": Fast-forward")
+            )
+            if fast_forward or tip in self._merges[target]:
+                return int(selector.rsplit("@{", 1)[1].removesuffix("}"))
         return None

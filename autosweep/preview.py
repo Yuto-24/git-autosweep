@@ -19,7 +19,7 @@ class Item:
 
 
 def busy_paths() -> set[Path]:
-    """Collect visible working directories and open files for this user."""
+    """Collect visible working directories, executables and open files for this user."""
     paths = {Path.cwd()}
     for proc in Path("/proc").iterdir():
         if not proc.name.isdecimal():
@@ -29,7 +29,7 @@ def busy_paths() -> set[Path]:
                 continue
             if (proc / "stat").read_text(errors="replace").rsplit(")", 1)[1].split()[0] == "Z":
                 continue
-            for link in [proc / "cwd", *(proc / "fd").iterdir()]:
+            for link in [proc / "cwd", proc / "exe", *(proc / "fd").iterdir()]:
                 try:
                     target = os.readlink(link)
                 except FileNotFoundError:
@@ -150,14 +150,16 @@ def items(repo: Repository, policy: Policy, busy: set[Path] | None):
     # A detached HEAD during a rebase can hide a reserved branch.
     # Do not advertise the former branch as eligible during that operation.
     for tree in repo.trees:
-        if tree.branch is not None or tree.missing:
+        if tree.branch is not None:
             continue
         try:
+            if tree.missing:
+                raise InspectionError("cannot verify detached checkout reservations")
             admin = Path(git(tree.path, "rev-parse", "--absolute-git-dir"))
             for marker in ("rebase-apply/head-name", "rebase-merge/head-name", "BISECT_START"):
                 file = admin / marker
                 if file.exists():
-                    name = file.read_text().strip().removeprefix("refs/heads/")
+                    name = file.read_text().removesuffix("\n").removeprefix("refs/heads/")
                     if name in decisions:
                         decisions[name] = keep("operation")
         except (OSError, InspectionError, UnicodeError):
@@ -174,7 +176,9 @@ def items(repo: Repository, policy: Policy, busy: set[Path] | None):
         except (InspectionError, OSError, ValueError, RuntimeError):
             choice, files = keep("incomplete"), ()
         yield Item(tree.branch, str(tree.path), tree.tip, choice.action, choice.reason, files)
-        if tree.branch and (choice.action != "automatic" or choice.reason == "tree_only"):
+        if tree.branch in decisions and (
+            choice.action != "automatic" or choice.reason == "tree_only"
+        ):
             decisions[tree.branch] = keep("linked")
     for name, outcome in decisions.items():
         yield Item(name, None, policy.branches[name][0], outcome.action, outcome.reason)
