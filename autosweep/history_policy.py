@@ -116,7 +116,7 @@ def integrated_tip(policy, tip, entries, unused):
         return auto("unused") if policy.due(last, "unused") else keep("grace")
     if merged is None or merged > policy.now:
         return keep("unknown_date")
-    return auto("merged") if policy.due(max(merged, last), "merged") else keep("grace")
+    return auto("merged") if policy.due(merged, "merged") else keep("grace")
 
 
 def classify_history(policy: Policy, name, tip, upstream, last, unused):

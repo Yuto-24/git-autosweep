@@ -94,7 +94,7 @@ class TestBranchHistory(Sandbox):
         self.new_work()
         self.git("merge", "-q", "--ff-only", "topic", when=START + 2 * DAY)
         self.git("branch", "-m", "topic", "renamed", when=START + 3 * DAY)
-        self.boundary("renamed", START + 10 * DAY, keep("grace"), auto("merged"))
+        self.boundary("renamed", START + 9 * DAY, keep("grace"), auto("merged"))
 
     def test_merge_with_expired_target_reflog_keeps_followup_work(self):
         self.new_work()
