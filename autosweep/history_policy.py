@@ -4,7 +4,7 @@ from itertools import pairwise
 from typing import NamedTuple
 
 from .git import InspectionError, git
-from .policy import Policy, auto, fast_forward, keep, review
+from .policy import Policy, ancestor, auto, fast_forward, keep, review
 
 
 class Entry(NamedTuple):
@@ -32,20 +32,51 @@ def branch_history(policy, name, tip, last):
         or git(policy.path, "rev-parse", "--verify", ref) != tip
     ):
         raise InspectionError("branch changed")
-    return entries
+    # A rename adds a reflog entry without acquiring a new tip. Keep the
+    # original entry and timestamp, including for a run of consecutive renames.
+    changes = [
+        newer
+        for newer, older in pairwise(entries)
+        if newer.oid != older.oid or not newer.message.startswith("Branch: renamed ")
+    ]
+    changes.append(entries[-1])
+    return changes
 
 
-def upstream_gone(policy, upstream):
+def check_upstream(policy, name, upstream, decision):
     if not upstream or not policy.remote:
-        return False
-    prefix = f"refs/remotes/{policy.remote.name}/"
-    if not upstream.startswith(prefix):
-        return False
+        return decision
     if policy.hub:
-        return upstream.removeprefix(prefix) not in policy.hub.heads
+        # Fetch refspecs may map a remote branch to a differently named local ref.
+        tracking, remote, source = git(
+            policy.path,
+            "for-each-ref",
+            "--format=%(upstream)%00%(upstream:remotename)%00%(upstream:remoteref)",
+            "refs/heads/" + name,
+        ).split("\0")
+        if tracking != upstream:
+            raise InspectionError("upstream changed")
+        if remote == ".":
+            return decision
+        if remote != policy.remote.name or not source.startswith("refs/heads/"):
+            raise InspectionError("unknown upstream branch")
+        branch = source.removeprefix("refs/heads/")
+        if branch not in policy.hub.heads:
+            return review("gone")
+        # The PR check covers local branch names. A head in the inventory
+        # alone cannot clear a differently named upstream for automation.
+        if decision.action == "automatic" and (
+            branch not in policy.branches or branch in policy.hub.pulls
+        ):
+            return keep("incomplete")
+        return decision
+    if not upstream.startswith(f"refs/remotes/{policy.remote.name}/"):
+        return decision
     # Without an online inventory only the configured tracking ref is observable.
     # Its absence warrants review, never an automatic decision.
-    return not git(policy.path, "rev-parse", "--verify", "--quiet", upstream, allowed=(0, 1))
+    if not git(policy.path, "rev-parse", "--verify", "--quiet", upstream, allowed=(0, 1)):
+        return review("gone")
+    return decision
 
 
 def temporary_merge(policy, name, tip):
@@ -59,11 +90,13 @@ def temporary_merge(policy, name, tip):
         if any(tip in row.split()[1:] for row in parents.splitlines()):
             return True
         log = git(policy.path, "reflog", "show", "--format=%H%x00%gs", ref)
-        if any(
-            row.startswith(tip + "\0") and fast_forward(row.split("\0", 1)[1])
-            for row in log.splitlines()
-        ):
-            return True
+        entries = [row.split("\0", 1) for row in log.splitlines()]
+        for index, (oid, message) in enumerate(entries):
+            if not fast_forward(message) or not ancestor(policy.path, tip, oid):
+                continue
+            # The temporary branch must have gained tip in this transition.
+            if index + 1 == len(entries) or not ancestor(policy.path, tip, entries[index + 1][0]):
+                return True
     return False
 
 
@@ -101,19 +134,13 @@ def post_merge_work(policy, fork, entries):
 
 
 def integrated_tip(policy, tip, entries, unused):
-    # A rename preserves the OID. Stop at the actual acquisition, including
-    # a reset to an old merged tip immediately before a rename.
-    last = acquired = entries[0].when
-    for newer, older in pairwise(entries):
-        if older.oid != tip or not newer.message.startswith("Branch: renamed "):
-            break
-        acquired = older.when
+    acquired = entries[0].when
     merged = min(
         (when for when in policy.integrations(tip) if when is not None and when >= acquired),
         default=None,
     )
     if unused and len(entries) == 1 and merged is None:
-        return auto("unused") if policy.due(last, "unused") else keep("grace")
+        return auto("unused") if policy.due(acquired, "unused") else keep("grace")
     if merged is None or merged > policy.now:
         return keep("unknown_date")
     return auto("merged") if policy.due(merged, "merged") else keep("grace")
@@ -133,10 +160,10 @@ def classify_history(policy: Policy, name, tip, upstream, last, unused):
         temporary_merge(policy, name, tip) or post_merge_work(policy, fork, entries)
     ):
         return keep("unique")
-    if upstream_gone(policy, upstream):
-        return review("gone")
     if fork == tip:
-        return integrated_tip(policy, tip, entries, unused)
-    if fully_undone(policy.path, fork, tip, entries):
-        return auto("undone") if policy.due(last, "undone") else keep("grace")
-    return review("inactive") if policy.due(last, "inactive") else keep("unique")
+        decision = integrated_tip(policy, tip, entries, unused)
+    elif fully_undone(policy.path, fork, tip, entries):
+        decision = auto("undone") if policy.due(entries[0].when, "undone") else keep("grace")
+    else:
+        decision = review("inactive") if policy.due(last, "inactive") else keep("unique")
+    return check_upstream(policy, name, upstream, decision)

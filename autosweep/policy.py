@@ -60,7 +60,9 @@ def ancestor(path, older, newer):
 
 
 def fast_forward(message):
-    return message.startswith("merge ") and message.endswith(
+    if message == "pull: Fast-forward":
+        return True
+    return message.startswith(("merge ", "pull ")) and message.endswith(
         (": Fast-forward", ": Fast-forward (no commit created; -m option ignored)")
     )
 
@@ -207,7 +209,9 @@ class Policy:
             if target not in self._merges:
                 history = git(self.path, "log", "--first-parent", "--merges", "--format=%P", target)
                 self._merges[target] = {p for row in history.splitlines() for p in row.split()[1:]}
-            if (oid == tip and fast_forward(message)) or tip in self._merges[target]:
+            # The walk above establishes that oid is tip or a descendant.
+            # A fast-forward to either integrates tip at the ref transition.
+            if fast_forward(message) or tip in self._merges[target]:
                 when = int(selector.rsplit("@{", 1)[1].removesuffix("}"))
                 if message.startswith("branch: Created from "):
                     # Creating a protected ref at an existing merge cannot

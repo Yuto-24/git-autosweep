@@ -5,6 +5,7 @@ from unittest.mock import patch
 
 from autosweep.cli import main
 from autosweep.git import Repository
+from autosweep.github import GitHub, Pull
 from autosweep.policy import Policy, auto, keep, review
 from autosweep.settings import Rule, Settings
 
@@ -66,6 +67,44 @@ class TestBranchHistory(Sandbox):
         self.git("commit", "-qam", "more", when=START + 4 * DAY)
         self.git("revert", "--no-edit", "HEAD", when=START + 5 * DAY)
         self.assertEqual(self.policy(100).classify("followup"), keep("unique"))
+
+    def test_work_after_fast_forward_to_descendant_stays_kept(self):
+        fork = self.new_work()
+        self.git("branch", "followup", "topic", when=START + 2 * DAY)
+        self.git("switch", "-q", "topic")
+        self.git("commit", "--allow-empty", "-qm", "descendant", when=START + 3 * DAY)
+        self.git("switch", "-qc", "develop", "main")
+        self.git("merge", "-q", "--ff-only", "topic", when=START + 4 * DAY)
+        self.git("commit", "--allow-empty", "-qm", "later", when=START + 5 * DAY)
+        self.git("switch", "-q", "followup")
+        (self.repo / "tracked").write_text("post-merge work")
+        self.git("commit", "-qam", "more", when=START + 6 * DAY)
+        self.git("revert", "--no-edit", "HEAD", when=START + 7 * DAY)
+        policy = self.policy(37)
+        self.assertEqual(policy.classify("followup"), keep("unique"))
+        self.assertEqual(list(policy.integrations(fork)), [START + 4 * DAY])
+
+    def test_pull_fast_forward_also_protects_followup_work(self):
+        self.new_work()
+        self.git("branch", "followup", "topic", when=START + 2 * DAY)
+        self.git("switch", "-q", "topic")
+        self.git("commit", "--allow-empty", "-qm", "descendant", when=START + 3 * DAY)
+        self.git("branch", "develop", "main")
+        # Model a pull reflog locally, without contacting a remote.
+        self.git(
+            "update-ref",
+            "-m",
+            "pull --ff-only . topic: Fast-forward",
+            "refs/heads/develop",
+            "topic",
+            when=START + 4 * DAY,
+        )
+        self.git("switch", "-q", "followup")
+        (self.repo / "tracked").write_text("later")
+        self.git("commit", "-qam", "later", when=START + 5 * DAY)
+        self.git("revert", "--no-edit", "HEAD", when=START + 6 * DAY)
+        self.git("branch", "-m", "renamed", when=START + 7 * DAY)
+        self.assertEqual(self.policy(40).classify("renamed"), keep("unique"))
 
     def test_earlier_protected_merge_does_not_hide_later_integration(self):
         self.new_work()
@@ -176,6 +215,28 @@ class TestBranchHistory(Sandbox):
         for branch in ("empty", "copy"):
             self.assertEqual(self.policy(45).classify(branch).action, "keep")
 
+    def test_undo_grace_ignores_only_same_oid_renames(self):
+        self.new_work()
+        self.git("switch", "-q", "topic")
+        self.git("branch", "-m", "first", when=START + 2 * DAY)
+        self.git("revert", "--no-edit", "HEAD", when=START + 3 * DAY)
+        self.git("branch", "-m", "second", when=START + 4 * DAY)
+        self.git("branch", "-m", "renamed", when=START + 5 * DAY)
+        self.git("branch", "-c", "renamed", "copy", when=START + 6 * DAY)
+        self.boundary("renamed", START + 33 * DAY, keep("grace"), auto("undone"))
+        self.assertEqual(self.policy(40).classify("copy"), keep("incomplete"))
+
+    def test_renamed_undo_merged_via_descendant_into_temporary_branch(self):
+        self.new_work()
+        self.git("switch", "-q", "topic")
+        self.git("revert", "--no-edit", "HEAD", when=START + 2 * DAY)
+        self.git("branch", "-m", "renamed", when=START + 3 * DAY)
+        self.git("switch", "-qc", "bundle", when=START + 4 * DAY)
+        self.git("commit", "--allow-empty", "-qm", "extra", when=START + 5 * DAY)
+        self.git("switch", "-qc", "experiment", "main", when=START + 6 * DAY)
+        self.git("merge", "-q", "--ff-only", "bundle", when=START + 7 * DAY)
+        self.assertEqual(self.policy(40).classify("renamed"), keep("unique"))
+
     def test_missing_undo_entry_never_qualifies(self):
         self.new_work()
         self.git("switch", "-q", "topic")
@@ -190,6 +251,47 @@ class TestBranchHistory(Sandbox):
         self.git("commit", "-qam", "next", when=START + 2 * DAY)
         self.git("revert", "--no-edit", "HEAD", when=START + 3 * DAY)
         self.boundary("topic", START + 93 * DAY, keep("unique"), review("inactive"))
+
+    def github_alias(self, tip):
+        self.git("remote", "add", "origin", "https://github.com/example/test")
+        self.git("config", "remote.origin.fetch", "+refs/heads/work:refs/remotes/origin/alias")
+        self.git("update-ref", "refs/remotes/origin/main", self.tip)
+        self.git("update-ref", "refs/remotes/origin/main", "main")
+        self.git("update-ref", "refs/remotes/origin/alias", tip)
+        self.git("branch", "--set-upstream-to=origin/alias", "topic")
+        return Repository.open(self.repo)
+
+    def test_github_upstream_uses_remote_branch_not_tracking_alias(self):
+        self.git("commit", "--allow-empty", "-qm", "base")
+        tip = self.new_work()
+        repo = self.github_alias(tip)
+        for branch, expected in (("work", keep("unique")), ("alias", review("gone"))):
+            heads = {"main": self.git("rev-parse", "main"), branch: tip}
+            hub = GitHub("main", heads, {"main"}, {})
+            with self.subTest(branch=branch), patch("autosweep.github.lookup", return_value=hub):
+                policy = Policy(repo, Settings(), START + 3 * DAY, online=True)
+                self.assertEqual(policy.classify("topic"), expected)
+
+    def test_remote_head_outside_pr_lookup_cannot_authorize_undo(self):
+        self.git("commit", "--allow-empty", "-qm", "base")
+        self.new_work()
+        self.git("switch", "-q", "topic")
+        self.git("revert", "--no-edit", "HEAD", when=START + 2 * DAY)
+        tip = self.git("rev-parse", "topic")
+        repo = self.github_alias(tip)
+        heads = {"main": self.git("rev-parse", "main"), "work": tip}
+        hub = GitHub("main", heads, {"main"}, {})
+        with patch("autosweep.github.lookup", return_value=hub):
+
+            def classify():
+                return Policy(repo, Settings(), START + 40 * DAY, online=True).classify("topic")
+
+            self.assertEqual(classify(), keep("incomplete"))
+            self.git("branch", "work", "topic", when=START + 3 * DAY)
+            hub.pulls["work"] = Pull("open", "", "", 0)
+            self.assertEqual(classify().action, "keep")
+            hub.pulls.clear()
+            self.assertEqual(classify(), auto("undone"))
 
     def test_missing_tracking_ref_with_different_name_is_review_only(self):
         tip = self.new_work()
