@@ -89,32 +89,33 @@ def classify_history(policy: Policy, name, tip, upstream, last, unused):
     entries = branch_history(policy, name, tip, last)
     if policy.discard and policy.discard[0] == name:
         return auto("discarded") if policy.discard[1] == tip else keep("incomplete")
-    if upstream_gone(policy, upstream):
-        return review("gone")
 
     bases = sorted(set(policy.targets.values()))
     forks = git(policy.path, "merge-base", "--all", tip, *bases).splitlines()
     if len(forks) != 1:
         return keep("incomplete")
     fork = forks[0]
-    if fork == tip:
-        if unused and len(entries) == 1:
-            return auto("unused") if policy.due(last, "unused") else keep("grace")
-        when = policy.integration(tip)
-        if not when or not 0 < when <= policy.now:
-            return keep("unknown_date")
-        if entries[-1].when > when or (
-            when < last and entries[0].message.startswith(("reset: ", "branch: Reset to "))
-        ):
-            return keep("unknown_date")
-        return auto("merged") if policy.due(max(when, last), "merged") else keep("grace")
+    if fork != tip:
+        if temporary_merge(policy, name, tip):
+            return keep("unique")
+        # Updating from a base can put the same commit in both reflogs.
+        # Only a qualifying transition on the target proves integration.
+        prior = next((entry for entry in entries[1:] if entry.oid == fork), None)
+        if prior and (integrated := policy.integration(fork)) and integrated >= prior.when:
+            return keep("unique")
 
-    if temporary_merge(policy, name, tip):
-        return keep("unique")
-    # A tip that was already integrated before further work on this branch
-    # must not become the baseline for treating that work as discarded.
-    if any(entry.oid == fork for entry in entries[1:-1]):
-        return keep("unique")
+    if upstream_gone(policy, upstream):
+        return review("gone")
+    if fork == tip:
+        when = policy.integration(tip)
+        if unused and len(entries) == 1 and (when is None or when <= last):
+            return auto("unused") if policy.due(last, "unused") else keep("grace")
+        # Require the current incarnation to have held the tip by integration.
+        # A later rename can conceal an earlier reset to a previously merged tip.
+        if not when or not last <= when <= policy.now:
+            return keep("unknown_date")
+        return auto("merged") if policy.due(when, "merged") else keep("grace")
+
     if fully_undone(policy.path, fork, tip, entries):
         return auto("undone") if policy.due(last, "undone") else keep("grace")
     return review("inactive") if policy.due(last, "inactive") else keep("unique")

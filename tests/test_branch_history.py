@@ -46,6 +46,47 @@ class TestBranchHistory(Sandbox):
         self.git("update-ref", "refs/heads/topic", old, when=START + 12 * DAY)
         self.assertEqual(self.policy(100).classify("topic"), keep("unknown_date"))
 
+    def test_rename_cannot_hide_when_a_reused_branch_acquired_its_tip(self):
+        self.new_work()
+        self.git("branch", "spare")
+        self.git("merge", "-q", "--ff-only", "topic", when=START + 2 * DAY)
+        self.git("branch", "-m", "topic", "previous", when=START + 3 * DAY)
+        self.git("branch", "-f", "spare", "main", when=START + 4 * DAY)
+        self.git("branch", "-m", "spare", "topic", when=START + 5 * DAY)
+        self.assertEqual(self.policy(100).classify("topic"), keep("unknown_date"))
+
+    def test_work_after_integration_of_the_creation_commit(self):
+        self.new_work()
+        self.git("branch", "followup", "topic", when=START + 2 * DAY)
+        self.git("switch", "-qc", "develop")
+        self.git("merge", "-q", "--ff-only", "followup", when=START + 3 * DAY)
+        self.boundary("followup", START + 10 * DAY, keep("grace"), auto("merged"))
+        self.git("switch", "-q", "followup")
+        (self.repo / "tracked").write_text("more")
+        self.git("commit", "-qam", "more", when=START + 4 * DAY)
+        self.git("revert", "--no-edit", "HEAD", when=START + 5 * DAY)
+        self.assertEqual(self.policy(100).classify("followup"), keep("unique"))
+
+    def test_updating_from_main_is_not_integration_into_main(self):
+        self.git("branch", "topic")
+        self.git("commit", "--allow-empty", "-qm", "base", when=START + DAY)
+        self.git("switch", "-q", "topic")
+        self.git("merge", "-q", "--ff-only", "main", when=START + 2 * DAY)
+        (self.repo / "tracked").write_text("unique")
+        self.git("commit", "-qam", "work", when=START + 3 * DAY)
+        self.boundary("topic", START + 93 * DAY, keep("unique"), review("inactive"))
+
+    def test_missing_upstream_does_not_override_temporary_merge(self):
+        tip = self.new_work()
+        self.git("remote", "add", "origin", "https://example.invalid/project")
+        ref = "refs/remotes/origin/topic"
+        self.git("update-ref", ref, tip)
+        self.git("branch", "--set-upstream-to=origin/topic", "topic")
+        self.git("switch", "-qc", "experiment")
+        self.git("merge", "-q", "--ff-only", "topic", when=START + 2 * DAY)
+        self.git("update-ref", "-d", ref)
+        self.assertEqual(self.policy(100).classify("topic"), keep("unique"))
+
     def test_additional_work_after_merge_stays_kept(self):
         self.new_work()
         self.git("merge", "-q", "--ff-only", "topic", when=START + 2 * DAY)

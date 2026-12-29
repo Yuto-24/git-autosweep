@@ -201,5 +201,10 @@ class Policy:
                 history = git(self.path, "log", "--first-parent", "--merges", "--format=%P", target)
                 self._merges[target] = {p for row in history.splitlines() for p in row.split()[1:]}
             if (oid == tip and fast_forward(message)) or tip in self._merges[target]:
-                return int(selector.rsplit("@{", 1)[1].removesuffix("}"))
+                when = int(selector.rsplit("@{", 1)[1].removesuffix("}"))
+                if message.startswith("branch: Created from "):
+                    # Creating a protected ref at an existing merge cannot
+                    # start grace before either the ref or the commit existed.
+                    when = max(when, int(git(self.path, "show", "-s", "--format=%ct", oid)))
+                return when
         return None
