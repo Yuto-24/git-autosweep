@@ -138,16 +138,21 @@ class Policy:
         pr = self.hub.pulls.get(name) if self.hub else None
         if pr and pr.state == "open":
             return keep("open")
-        if pr and (pr.state == "ambiguous" or pr.tip != tip):
+        # A lookup by local name cannot rule out PRs on a differently named upstream.
+        if self.hub and upstream and upstream != f"refs/remotes/{self.remote.name}/{name}":
             return keep("mismatch")
         last, unused = latest(self.path, "refs/heads/" + name)
         if not 0 < last <= self.now:
             return keep("incomplete")
         if pr:
-            if last > pr.when or not 0 < pr.when <= self.now:
+            if not pr.matches(tip, self.hub.heads.get(name, tip), last, self.now):
+                return keep("mismatch")
+            if git(self.path, "rev-parse", "--verify", "refs/heads/" + name) != tip:
                 return keep("mismatch")
             if pr.state == "closed":
                 return auto("closed")
+            # Squash and rebase can change commit IDs. Check the reported merge
+            # result against the current eligible target, after matching the PR head.
             if pr.base not in self.targets or not ancestor(
                 self.path, pr.merge, self.targets[pr.base]
             ):
