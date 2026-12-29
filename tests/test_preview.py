@@ -139,12 +139,14 @@ class TestPreview(Sandbox):
         run(self.tree, "commit", "-qm", "tracked executable")
         self.git("merge", "--no-ff", "-qm", "merge", "test")
         self.assertEqual(self.report()[0].action, "automatic")
-        with subprocess.Popen([server, "60"], cwd=self.home) as process:
+        # Multicall coreutils dispatches on argv[0]. Only /proc/<pid>/exe should point at server.
+        with subprocess.Popen(["sleep", "60"], executable=server, cwd=self.home) as process:
             try:
                 proc = Path("/proc") / str(process.pid)
                 with patch.object(Path, "iterdir", autospec=True, side_effect=self.proc_only(proc)):
                     busy = busy_paths()
                 tree, branch = self.report(busy)
+                self.assertIsNone(process.poll())
                 self.assertEqual(tree.reason, "busy")
                 self.assertEqual(branch.action, "keep")
             finally:
