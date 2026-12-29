@@ -67,6 +67,44 @@ class TestBranchHistory(Sandbox):
         self.git("revert", "--no-edit", "HEAD", when=START + 5 * DAY)
         self.assertEqual(self.policy(100).classify("followup"), keep("unique"))
 
+    def test_earlier_protected_merge_does_not_hide_later_integration(self):
+        self.new_work()
+        self.git("switch", "-qc", "develop")
+        self.git("merge", "-q", "--ff-only", "topic", when=START + 2 * DAY)
+        self.git("branch", "followup", when=START + 3 * DAY)
+        self.git("switch", "-q", "main")
+        self.git("merge", "-q", "--ff-only", "followup", when=START + 4 * DAY)
+        self.git("switch", "-q", "followup")
+        (self.repo / "tracked").write_text("more")
+        self.git("commit", "-qam", "more", when=START + 5 * DAY)
+        self.git("revert", "--no-edit", "HEAD", when=START + 6 * DAY)
+        self.assertEqual(self.policy(100).classify("followup"), keep("unique"))
+
+    def test_later_merge_of_previous_base_does_not_hide_completed_undo(self):
+        self.new_work()
+        self.git("switch", "-qc", "followup", "topic", when=START + 2 * DAY)
+        (self.repo / "tracked").write_text("more")
+        self.git("commit", "-qam", "more", when=START + 3 * DAY)
+        self.git("revert", "--no-edit", "HEAD", when=START + 4 * DAY)
+        self.git("switch", "-q", "main")
+        self.git("merge", "-q", "--ff-only", "topic", when=START + 5 * DAY)
+        self.boundary("followup", START + 34 * DAY, keep("grace"), auto("undone"))
+
+    def test_rename_alone_preserves_verified_merge(self):
+        self.new_work()
+        self.git("merge", "-q", "--ff-only", "topic", when=START + 2 * DAY)
+        self.git("branch", "-m", "topic", "renamed", when=START + 3 * DAY)
+        self.boundary("renamed", START + 10 * DAY, keep("grace"), auto("merged"))
+
+    def test_merge_with_expired_target_reflog_keeps_followup_work(self):
+        self.new_work()
+        self.git("merge", "-q", "--no-ff", "topic", "-m", "merge", when=START + 2 * DAY)
+        self.git("switch", "-q", "topic")
+        (self.repo / "tracked").write_text("more")
+        self.git("commit", "-qam", "more", when=START + 3 * DAY)
+        self.git("reflog", "expire", "--expire=all", "refs/heads/main")
+        self.assertEqual(self.policy(100).classify("topic").action, "keep")
+
     def test_updating_from_main_is_not_integration_into_main(self):
         self.git("branch", "topic")
         self.git("commit", "--allow-empty", "-qm", "base", when=START + DAY)

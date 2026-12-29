@@ -177,11 +177,16 @@ class Policy:
         return self._reflogs[ref]
 
     def integration(self, tip):
+        return next((when for when in self.integrations(tip) if when is not None), None)
+
+    def integrations(self, tip):
+        """Yield each protected transition, or None for missing ref evidence."""
         for name, target in self.targets.items():
             if not ancestor(self.path, tip, target):
                 continue
             entries = self._target_reflog(name)
             if not entries or entries[0][0] != target:
+                yield None
                 continue
 
             # A merge commit proves ancestry, not when this ref acquired it.
@@ -195,7 +200,9 @@ class Policy:
                 oid, selector, message = previous
             else:
                 if not message.startswith("branch: Created from "):
-                    continue  # Truncated history cannot establish the transition.
+                    if not message.startswith("commit (initial): "):
+                        yield None  # Truncated history cannot establish the transition.
+                    continue
 
             if target not in self._merges:
                 history = git(self.path, "log", "--first-parent", "--merges", "--format=%P", target)
@@ -206,5 +213,4 @@ class Policy:
                     # Creating a protected ref at an existing merge cannot
                     # start grace before either the ref or the commit existed.
                     when = max(when, int(git(self.path, "show", "-s", "--format=%ct", oid)))
-                return when
-        return None
+                yield when
