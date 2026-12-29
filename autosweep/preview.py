@@ -58,7 +58,6 @@ def busy_paths() -> set[Path]:
                 continue
             cwd = Path(os.readlink(proc / "cwd"))
             paths.add(cwd)
-            paths.update(argument_paths(proc, cwd))
             for link in [proc / "exe", *(proc / "fd").iterdir()]:
                 try:
                     target = os.readlink(link)
@@ -66,6 +65,8 @@ def busy_paths() -> set[Path]:
                     continue  # A file descriptor closed during inspection.
                 if target.startswith("/"):
                     paths.add(Path(target))
+            # Resolve command-line paths only after sampling live kernel links.
+            paths.update(argument_paths(proc, cwd))
         except (FileNotFoundError, ProcessLookupError):
             continue
     return paths
