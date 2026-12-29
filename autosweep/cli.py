@@ -49,7 +49,8 @@ MESSAGES = {
     "other_base": ("Unverified merge target", "マージ先を確認できません"),
     "merged": ("Merged", "マージ済み"),
     "grace": ("Grace period", "猶予期間内"),
-    "gone": ("Upstream removed", "リモート側で削除済み"),
+    "gone": ("Upstream missing", "上流ブランチが見つかりません"),
+    "discarded": ("Explicitly discarded", "明示的に破棄済み"),
     "unused": ("No independent changes", "作成後の変更なし"),
     "unknown_date": ("Merge time unknown", "マージ時刻不明"),
     "undone": ("All changes undone", "変更取り消し済み"),
@@ -106,6 +107,15 @@ def parser(ja):
         action="store_true",
         help=text("one JSON object per repository", "1行1リポジトリの JSON"),
     )
+    scan.add_argument(
+        "--discard",
+        nargs=3,
+        metavar=("CHECKOUT", "BRANCH", "FULL_TIP"),
+        help=text(
+            "mark this exact tip as discarded for this preview only (primary checkout path)",
+            "主作業ディレクトリ・ブランチ名・完全な先端 ID を指定し、今回のみ破棄済みとして判定",
+        ),
+    )
     return cli
 
 
@@ -144,11 +154,12 @@ def configure(args, cfg, now):
         cfg.write(shared=kind in PORTABLE)
 
 
-def preview(cfg, now, online, machine, ja):
+def preview(cfg, now, online, machine, ja, *, discard=None):
     try:
         busy = busy_paths()
     except OSError:
         busy = None
+    discard_path = canonical(discard[0]) if discard else None
     failed = False
     if not machine:
         print(
@@ -159,6 +170,8 @@ def preview(cfg, now, online, machine, ja):
         if found.repo:
             try:
                 policy = Policy(found.repo, cfg, now, online)
+                if discard and discard_path == str(found.repo.path):
+                    policy.discard = (discard[1], discard[2])
                 report["items"] = [asdict(item) for item in items(found.repo, policy, busy)]
                 if policy.problem:
                     report["status"] = policy.problem
@@ -196,7 +209,12 @@ def main(argv=None):
         now = int(time.time())
         if args.command in (None, "preview"):
             return preview(
-                cfg, now, getattr(args, "github", False), getattr(args, "json", False), ja
+                cfg,
+                now,
+                getattr(args, "github", False),
+                getattr(args, "json", False),
+                ja,
+                discard=getattr(args, "discard", None),
             )
         configure(args, cfg, now)
         return 0

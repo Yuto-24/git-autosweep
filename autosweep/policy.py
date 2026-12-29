@@ -59,6 +59,12 @@ def ancestor(path, older, newer):
     return git(path, "merge-base", older, newer, allowed=(0, 1)) == older
 
 
+def fast_forward(message):
+    return message.startswith("merge ") and message.endswith(
+        (": Fast-forward", ": Fast-forward (no commit created; -m option ignored)")
+    )
+
+
 class Policy:
     def __init__(self, repo: Repository, cfg: Settings, now: int, online=False):
         self.cfg, self.now, self.path = cfg, now, repo.path
@@ -71,6 +77,7 @@ class Policy:
         self.remote = None
         self.remote_default = None
         self.problem = None
+        self.discard: tuple[str, str] | None = None
         self._merges = {}
         self._reflogs = {}
         if repo.remotes:
@@ -154,30 +161,9 @@ class Policy:
                 return keep("other_base")
             return auto("merged") if self.due(pr.when, "merged") else keep("grace")
 
-        if (
-            self.hub
-            and upstream
-            and upstream == f"refs/remotes/{self.remote.name}/{name}"
-            and name not in self.hub.heads
-        ):
-            return review("gone")
-        bases = list(self.targets.values())
-        if any(ancestor(self.path, tip, target) for target in bases):
-            if unused:
-                return auto("unused") if self.due(last, "unused") else keep("grace")
-            when = self.integration(tip)
-            if when:
-                return auto("merged") if self.due(max(when, last), "merged") else keep("grace")
-            return keep("unknown_date")
+        from .history_policy import classify_history
 
-        # A reverted branch is compared with its own fork point, not with
-        # today's base tree, which may have changed independently.
-        fork = git(self.path, "merge-base", self.targets[self.default], tip)
-        if fork != tip and git(self.path, "rev-parse", tip + "^{tree}") == git(
-            self.path, "rev-parse", fork + "^{tree}"
-        ):
-            return auto("undone") if self.due(last, "undone") else keep("grace")
-        return review("inactive") if self.due(last, "inactive") else keep("unique")
+        return classify_history(self, name, tip, upstream, last, unused)
 
     def _target_reflog(self, name):
         ref = f"refs/heads/{name}"
@@ -214,9 +200,6 @@ class Policy:
             if target not in self._merges:
                 history = git(self.path, "log", "--first-parent", "--merges", "--format=%P", target)
                 self._merges[target] = {p for row in history.splitlines() for p in row.split()[1:]}
-            fast_forward = (
-                oid == tip and message.startswith("merge ") and message.endswith(": Fast-forward")
-            )
-            if fast_forward or tip in self._merges[target]:
+            if (oid == tip and fast_forward(message)) or tip in self._merges[target]:
                 return int(selector.rsplit("@{", 1)[1].removesuffix("}"))
         return None
