@@ -14,29 +14,51 @@ def outside_index(root: Path, tracked: set[str]) -> tuple[str, ...]:
     Neither ignore rules nor a generated directory name prove reproducibility.
     Don't follow links, cross filesystems or silently skip unreadable directories.
     """
-    device = root.stat().st_dev
-    pending = [root]
+    root_info = root.lstat()
+    device = root_info.st_dev
     others = []
-    while pending:
-        directory = pending.pop()
-        with os.scandir(directory) as entries:
-            for entry in entries:
-                if directory == root and entry.name == ".git":
-                    continue
-                info = entry.stat(follow_symlinks=False)
-                path = Path(entry.path)
-                if info.st_dev != device:
-                    raise InspectionError("mounted data in checkout")
-                if stat.S_ISDIR(info.st_mode):
-                    pending.append(path)
-                elif not (stat.S_ISREG(info.st_mode) or stat.S_ISLNK(info.st_mode)):
-                    raise InspectionError("special file in checkout")
-                else:
-                    name = str(path.relative_to(root))
-                    if name in tracked:
-                        tracked.remove(name)
+
+    def same_directory(info, expected):
+        return (
+            stat.S_ISDIR(info.st_mode)
+            and info.st_dev == expected.st_dev
+            and info.st_ino == expected.st_ino
+        )
+
+    def scan(directory, relative, expected, parent_fd=None):
+        # Open relative to the already-verified parent. A symlink substitution
+        # at any depth cannot redirect the walk into a different directory.
+        fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent_fd)
+        try:
+            if not same_directory(os.fstat(fd), expected):
+                raise InspectionError("directory replaced during checkout inspection")
+            with os.scandir(fd) as entries:
+                for entry in entries:
+                    if not relative.parts and entry.name == ".git":
+                        continue
+                    info = entry.stat(follow_symlinks=False)
+                    path = relative / entry.name
+                    if info.st_dev != device:
+                        raise InspectionError("mounted data in checkout")
+                    if stat.S_ISDIR(info.st_mode):
+                        scan(entry.name, path, info, fd)
+                    elif not (stat.S_ISREG(info.st_mode) or stat.S_ISLNK(info.st_mode)):
+                        raise InspectionError("special file in checkout")
                     else:
-                        others.append(name)
+                        name = str(path)
+                        if name in tracked:
+                            tracked.remove(name)
+                        else:
+                            others.append(name)
+            # An opened descriptor still refers to the original directory if
+            # it is renamed. Refuse a stale clean result after such a change.
+            current = os.stat(directory, dir_fd=parent_fd, follow_symlinks=False)
+            if not same_directory(current, expected):
+                raise InspectionError("directory replaced during checkout inspection")
+        finally:
+            os.close(fd)
+
+    scan(root, Path(), root_info)
     if tracked:
         raise InspectionError("missing tracked files")
     return tuple(sorted(others))

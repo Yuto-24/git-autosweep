@@ -1,3 +1,4 @@
+import errno
 import io
 import json
 import os
@@ -10,7 +11,7 @@ from unittest.mock import patch
 from autosweep.cli import main
 from autosweep.git import Repository
 from autosweep.policy import auto, keep
-from autosweep.preview import busy_paths, items
+from autosweep.preview import argument_paths, busy_paths, items
 from autosweep.settings import Rule, Settings
 
 from .common import DAY, START, Sandbox, run
@@ -156,6 +157,77 @@ class TestWorktreeProtection(Sandbox):
         self.assertEqual((tree.action, tree.files), ("review", ("alias",)))
         self.assertEqual(branches["feature"].action, "keep")
 
+    def test_directory_replaced_with_symlink_during_scan_is_kept(self):
+        directory = self.tree / "dir"
+        directory.mkdir()
+        (directory / "file").write_text("tracked")
+        run(self.tree, "add", "dir")
+        run(self.tree, "commit", "-qm", "tracked directory")
+        self.git("merge", "--no-ff", "-qm", "merge", "feature")
+        self.touch(START)
+        self.assertEqual(self.report()[0].action, "automatic")
+        elsewhere = self.home / "separate"
+        elsewhere.mkdir()
+        (elsewhere / "file").write_text("tracked")
+        displaced = self.home / "original"
+        scandir = os.scandir
+        replaced = False
+
+        def replace_directory(path):
+            nonlocal replaced
+            actual = (
+                Path(os.readlink(f"/proc/self/fd/{path}")) if isinstance(path, int) else Path(path)
+            )
+            if actual == directory and not replaced:
+                directory.rename(displaced)
+                directory.symlink_to(elsewhere)
+                replaced = True
+            return scandir(path)
+
+        with patch("os.scandir", side_effect=replace_directory):
+            tree, branches = self.report()
+        self.assertTrue(replaced)
+        self.assertEqual((tree.action, branches["feature"].action), ("keep", "keep"))
+
+    def test_directory_replaced_with_symlink_before_open_is_not_scanned(self):
+        directory = self.tree / "dir"
+        directory.mkdir()
+        (directory / "file").write_text("tracked")
+        run(self.tree, "add", "dir")
+        run(self.tree, "commit", "-qm", "tracked directory")
+        self.git("merge", "--no-ff", "-qm", "merge", "feature")
+        self.touch(START)
+        elsewhere = self.home / "separate"
+        elsewhere.mkdir()
+        (elsewhere / "file").write_text("tracked")
+        displaced = self.home / "original"
+        open_directory = os.open
+        scandir = os.scandir
+        replaced = False
+
+        def replace_before_open(path, flags, *args, **kwargs):
+            nonlocal replaced
+            if path == "dir" and kwargs.get("dir_fd") is not None:
+                directory.rename(displaced)
+                directory.symlink_to(elsewhere)
+                replaced = True
+            return open_directory(path, flags, *args, **kwargs)
+
+        def reject_external_scan(path):
+            actual = (
+                Path(os.readlink(f"/proc/self/fd/{path}")) if isinstance(path, int) else Path(path)
+            )
+            self.assertNotEqual(actual.resolve(), elsewhere)
+            return scandir(path)
+
+        with (
+            patch("os.open", side_effect=replace_before_open),
+            patch("os.scandir", side_effect=reject_external_scan),
+        ):
+            tree, branches = self.report()
+        self.assertTrue(replaced)
+        self.assertEqual((tree.action, branches["feature"].action), ("keep", "keep"))
+
     def test_same_tip_switch_cannot_release_current_branch(self):
         self.git("branch", "other")
         repo = Repository.open(self.repo)
@@ -199,7 +271,10 @@ class TestWorktreeProtection(Sandbox):
         scandir = os.scandir
 
         def denied(path):
-            if Path(path) == output:
+            actual = (
+                Path(os.readlink(f"/proc/self/fd/{path}")) if isinstance(path, int) else Path(path)
+            )
+            if actual == output:
                 raise PermissionError
             return scandir(path)
 
@@ -225,3 +300,35 @@ class TestWorktreeProtection(Sandbox):
                 self.assertEqual((tree.reason, branches["feature"].action), ("busy", "keep"))
             finally:
                 process.terminate()
+
+    def test_long_invalid_process_argument_does_not_hide_busy_checkout(self):
+        command = [
+            sys.executable,
+            "-c",
+            "import time; time.sleep(30)",
+            "--data=/" + "x" * 256,
+            f"--root={self.tree}",
+        ]
+        with subprocess.Popen(command, cwd=self.home) as process:
+            try:
+                proc = Path("/proc") / str(process.pid)
+                iterdir = Path.iterdir
+
+                def isolated(path):
+                    return iter([proc]) if path == Path("/proc") else iterdir(path)
+
+                with patch.object(Path, "iterdir", isolated):
+                    tree, branches = self.report(busy=busy_paths())
+                self.assertEqual((tree.reason, branches["feature"].action), ("busy", "keep"))
+            finally:
+                process.terminate()
+
+    def test_process_argument_permission_failure_is_not_ignored(self):
+        proc = self.home / "fake-proc"
+        proc.mkdir()
+        (proc / "cmdline").write_bytes(b"--root=/hidden\0")
+        with (
+            patch.object(Path, "resolve", side_effect=PermissionError(errno.EACCES, "denied")),
+            self.assertRaises(PermissionError),
+        ):
+            list(argument_paths(proc, self.home))

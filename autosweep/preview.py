@@ -1,5 +1,6 @@
 """Combine branch decisions with checkout-specific protection."""
 
+import errno
 import os
 from collections import Counter
 from dataclasses import dataclass
@@ -37,6 +38,9 @@ def argument_paths(proc: Path, cwd: Path):
                 yield (cwd / value).resolve(strict=True)
             except (FileNotFoundError, NotADirectoryError):
                 pass
+            except OSError as exc:
+                if exc.errno != errno.ENAMETOOLONG:
+                    raise
             except RuntimeError as exc:
                 raise OSError("unresolvable process path") from exc
         previous = value
