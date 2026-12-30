@@ -82,6 +82,7 @@ class Policy:
         self.discard: tuple[str, str] | None = None
         self._merges = {}
         self._reflogs = {}
+        self._upstream_sources = {}
         if repo.remotes:
             if len(repo.remotes) != 1:
                 self.problem = "multiple_remotes"
@@ -91,8 +92,19 @@ class Policy:
                 if not online:
                     self.problem = "github_offline"
                     return
+                names = dict.fromkeys(self.branches)
+                for branch, (_, upstream) in self.branches.items():
+                    if not upstream:
+                        continue
+                    try:
+                        source = self.upstream_source(branch, upstream)
+                    except (InspectionError, ValueError, OSError):
+                        continue  # Unresolved upstreams cannot authorize a candidate.
+                    self._upstream_sources[branch] = source
+                    if source is not None:
+                        names[source] = None
                 try:
-                    self.hub = github.lookup(self.remote, list(self.branches))
+                    self.hub = github.lookup(self.remote, list(names))
                 except InspectionError:
                     self.problem = "github_error"
                     return
@@ -120,6 +132,28 @@ class Policy:
             self.problem = "unknown_base"
         if git(repo.path, "rev-parse", "--is-shallow-repository") != "false":
             self.problem = "shallow"
+
+    def upstream_source(self, name, upstream):
+        # A configured fetch refspec can rename a server branch locally.
+        tracking, remote, source = git(
+            self.path,
+            "for-each-ref",
+            "--format=%(upstream)%00%(upstream:remotename)%00%(upstream:remoteref)",
+            "refs/heads/" + name,
+        ).split("\0")
+        if tracking != upstream:
+            raise InspectionError("upstream changed")
+        if remote == ".":
+            return None
+        if remote != self.remote.name or not source.startswith("refs/heads/"):
+            raise InspectionError("unknown upstream branch")
+        return source.removeprefix("refs/heads/")
+
+    def queried_upstream_source(self, name, upstream):
+        source = self.upstream_source(name, upstream)
+        if name not in self._upstream_sources or self._upstream_sources[name] != source:
+            raise InspectionError("upstream lookup changed")
+        return source
 
     def due(self, since, rule):
         return 0 < since <= self.now - self.cfg.days[rule] * 86400
@@ -153,7 +187,10 @@ class Policy:
         if pr:
             # Completion evidence for the local name cannot clear another upstream.
             # Without a PR, the history policy checks the resolved upstream itself.
-            if upstream and upstream != f"refs/remotes/{self.remote.name}/{name}":
+            if upstream and (
+                upstream != f"refs/remotes/{self.remote.name}/{name}"
+                or self.queried_upstream_source(name, upstream) != name
+            ):
                 return keep("mismatch")
             if not pr.matches(tip, self.hub.heads.get(name, tip), last, self.now):
                 return keep("mismatch")

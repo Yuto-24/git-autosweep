@@ -43,37 +43,27 @@ def branch_history(policy, name, tip, last):
     return changes
 
 
-def check_upstream(policy, name, upstream, decision):
+def check_upstream(policy, name, upstream, decision, *, known_only=False):
     if not upstream or not policy.remote:
         return decision
     if policy.hub:
-        # Fetch refspecs may map a remote branch to a differently named local ref.
-        tracking, remote, source = git(
-            policy.path,
-            "for-each-ref",
-            "--format=%(upstream)%00%(upstream:remotename)%00%(upstream:remoteref)",
-            "refs/heads/" + name,
-        ).split("\0")
-        if tracking != upstream:
-            raise InspectionError("upstream changed")
-        if remote == ".":
+        branch = policy.queried_upstream_source(name, upstream)
+        if branch is None:
             # This lookup does not establish the local upstream's own tracking chain.
             return keep("incomplete")
-        if remote != policy.remote.name or not source.startswith("refs/heads/"):
-            raise InspectionError("unknown upstream branch")
-        branch = source.removeprefix("refs/heads/")
         pr = policy.hub.pulls.get(branch)
         if pr:
             # Known PR protection also outranks inactivity and a missing server head.
             return keep("open") if pr.state == "open" else keep("incomplete")
+        if known_only:
+            return decision
         if branch not in policy.hub.heads:
             return review("gone")
-        # The PR check covers local branch names. A head in the inventory
-        # alone cannot clear a differently named upstream for automation.
+        # Do not expand automatic eligibility for a differently named upstream.
         if decision.action == "automatic" and branch not in policy.branches:
             return keep("incomplete")
         return decision
-    if not upstream.startswith(f"refs/remotes/{policy.remote.name}/"):
+    if known_only or not upstream.startswith(f"refs/remotes/{policy.remote.name}/"):
         return decision
     # Without an online inventory only the configured tracking ref is observable.
     # Its absence warrants review, never an automatic decision.
@@ -164,7 +154,9 @@ def classify_history(policy: Policy, name, tip, upstream, last, unused):
     if fork != tip and (
         temporary_merge(policy, name, tip) or post_merge_work(policy, fork, entries)
     ):
-        return keep("unique")
+        # Keep the history decision unless known upstream PR evidence also protects
+        # the worktree. A missing server head must not override this history.
+        return check_upstream(policy, name, upstream, keep("unique"), known_only=True)
     if fork == tip:
         decision = integrated_tip(policy, tip, entries, unused)
     elif fully_undone(policy.path, fork, tip, entries):

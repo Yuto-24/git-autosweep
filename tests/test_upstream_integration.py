@@ -2,6 +2,7 @@
 
 import io
 import json
+import os
 from contextlib import redirect_stdout
 from unittest.mock import patch
 
@@ -9,6 +10,7 @@ from autosweep.cli import main
 from autosweep.git import Repository
 from autosweep.github import GitHub, Pull
 from autosweep.policy import Policy, auto, keep, review
+from autosweep.preview import items
 from autosweep.settings import Settings
 
 from .common import DAY, START, Sandbox
@@ -123,6 +125,80 @@ class TestUpstreamIntegration(Sandbox):
                     with self.subTest(present=present, state=state, age=age):
                         expected = keep("open") if state == "open" else keep("incomplete")
                         self.assertEqual(self.decide(age=age), expected)
+
+    def idle_worktree(self):
+        tree = self.home / "idle"
+        self.git("worktree", "add", "-q", str(tree), "topic", when=START + 4 * DAY)
+        os.utime(tree, (START + 4 * DAY, START + 4 * DAY))
+        return tree
+
+    def upstream_preview(self, tree):
+        def lookup(remote, names):
+            self.assertEqual(remote.name, "origin")
+            return GitHub(
+                self.hub.default,
+                self.hub.heads,
+                self.hub.protected,
+                {name: pr for name, pr in self.hub.pulls.items() if name in names},
+            )
+
+        repo = Repository.open(self.repo)
+        with patch("autosweep.github.lookup", side_effect=lookup) as call:
+            policy = Policy(repo, Settings(), START + 100 * DAY, online=True)
+        outcome = next(item for item in items(repo, policy, set()) if item.path == str(tree))
+        return outcome, call.call_args.args[1]
+
+    def test_upstream_source_pr_protects_idle_worktree(self):
+        tip = self.new_work()
+        self.upstream(tip)
+        tree = self.idle_worktree()
+        for state, reason in (("open", "open"), ("closed", "incomplete")):
+            with self.subTest(state=state):
+                self.hub.pulls["work"] = Pull(state, tip, "main", START + 5 * DAY, tip)
+                outcome, names = self.upstream_preview(tree)
+                self.assertEqual((outcome.action, outcome.reason), ("keep", reason))
+                self.assertIn("work", names)
+                self.assertNotIn("alias", names)
+                self.assertEqual(len(names), len(set(names)))
+
+    def test_changed_source_refspec_invalidates_upstream_lookup(self):
+        tip = self.new_work()
+        self.upstream(tip)
+        with patch("autosweep.github.lookup", return_value=self.hub):
+            policy = Policy(Repository.open(self.repo), Settings(), START + 100 * DAY, online=True)
+        self.git("config", "remote.origin.fetch", "+refs/heads/other:refs/remotes/origin/alias")
+        self.git("config", "branch.topic.merge", "refs/heads/other")
+        self.assertEqual(policy.classify("topic"), keep("incomplete"))
+
+    def test_temporary_merge_cannot_hide_upstream_pr(self):
+        tip = self.new_work()
+        self.git("switch", "-qc", "temporary")
+        self.git("merge", "-q", "--ff-only", "topic", when=START + 2 * DAY)
+        self.git("switch", "-q", "main")
+        self.upstream(tip)
+        self.git("branch", "work", "topic")  # Already in the local-name lookup.
+        tree = self.idle_worktree()
+        self.hub.pulls["work"] = Pull("open", tip, "main", START + 5 * DAY, tip)
+        outcome, _ = self.upstream_preview(tree)
+        self.assertEqual((outcome.action, outcome.reason), ("keep", "open"))
+        self.hub.pulls.clear()
+        self.hub.heads.pop("work")
+        self.assertEqual(self.decide(age=100), keep("unique"))
+
+    def test_unknown_protected_integration_cannot_hide_upstream_pr(self):
+        tip = self.new_work()
+        self.upstream(tip)
+        self.git("reflog", "expire", "--expire=all", "refs/remotes/origin/main")
+        self.git("branch", "work", "topic")
+        tree = self.idle_worktree()
+        for state, reason in (("open", "open"), ("merged", "incomplete")):
+            with self.subTest(state=state):
+                self.hub.pulls["work"] = Pull(state, tip, "main", START + 5 * DAY, tip)
+                outcome, _ = self.upstream_preview(tree)
+                self.assertEqual((outcome.action, outcome.reason), ("keep", reason))
+        self.hub.pulls.clear()
+        self.hub.heads.pop("work")
+        self.assertEqual(self.decide(age=100), keep("unique"))
 
     def test_preview_reports_upstream_and_preserves_repository(self):
         tip = self.new_work()

@@ -47,6 +47,7 @@ class TestPullEvidence(Sandbox):
         }
         self.closed = {"totalCount": 1, "nodes": [self.pr]}
         self.opened = {"totalCount": 0}
+        self.upstream_opened = {"totalCount": 0}
 
     def track(self, name, oid):
         self.heads[name] = oid
@@ -65,6 +66,8 @@ class TestPullEvidence(Sandbox):
             "p0": {"totalCount": 0, "nodes": []},
             "o1": self.opened,
             "p1": self.closed,
+            "o2": self.upstream_opened,
+            "p2": {"totalCount": 0, "nodes": []},
         }
         return [pages, {"data": {"repository": fields}}]
 
@@ -212,12 +215,29 @@ class TestPullEvidence(Sandbox):
         self.track("replacement", self.head)
         self.git("branch", "--set-upstream-to=origin/replacement", "topic")
         self.assertEqual(self.decide(), keep("mismatch"))
-        # Nothing under the local name. An uninspected upstream cannot clear it.
+        # No PR under the local name, but the actual source has an open PR.
         self.closed.update(totalCount=0, nodes=[])
+        self.upstream_opened["totalCount"] = 1
+        with patch("autosweep.github.api", side_effect=self.responses()) as call:
+            policy = Policy(Repository.open(self.repo), Settings(), DUE, online=True)
+        query = call.call_args.args[-1]
+        self.assertIn('o2:pullRequests(headRefName:"replacement",states:OPEN', query)
+        self.assertEqual(policy.classify("topic"), keep("open"))
+        self.upstream_opened["totalCount"] = 0
         self.git("merge", "-q", "--no-ff", "topic", "-m", "merge", when=END)
         self.track("main", self.git("rev-parse", "HEAD"))
         # History still retains it; the tracking reflog cannot establish merge time.
         self.assertEqual(self.decide(), keep("unknown_date"))
+
+    def test_same_named_tracking_ref_does_not_clear_different_source(self):
+        self.heads["replacement"] = self.head
+        self.git(
+            "config", "remote.origin.fetch", "+refs/heads/replacement:refs/remotes/origin/topic"
+        )
+        self.git("update-ref", "refs/remotes/origin/topic", self.head)
+        self.git("config", "branch.topic.remote", "origin")
+        self.git("config", "branch.topic.merge", "refs/heads/replacement")
+        self.assertEqual(self.decide(), keep("mismatch"))
 
     def test_local_reference_changes_during_lookup(self):
         with patch("autosweep.github.api", side_effect=self.responses()):
