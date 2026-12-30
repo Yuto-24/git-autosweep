@@ -134,17 +134,21 @@ class TestPreview(Sandbox):
 
     def test_running_executable_outside_cwd(self):
         server = self.tree / "server"
-        shutil.copy2(shutil.which("sleep"), server)
+        shutil.copy2("/bin/sh", server)
         run(self.tree, "add", "server")
         run(self.tree, "commit", "-qm", "tracked executable")
         self.git("merge", "--no-ff", "-qm", "merge", "test")
         self.assertEqual(self.report()[0].action, "automatic")
-        with subprocess.Popen([server, "60"], cwd=self.home) as process:
+        # Wait on an empty pipe. Only /proc/<pid>/exe should reveal the checkout path.
+        with subprocess.Popen(
+            ["server"], executable=server, cwd=self.home, stdin=subprocess.PIPE
+        ) as process:
             try:
                 proc = Path("/proc") / str(process.pid)
                 with patch.object(Path, "iterdir", autospec=True, side_effect=self.proc_only(proc)):
                     busy = busy_paths()
                 tree, branch = self.report(busy)
+                self.assertIsNone(process.poll())
                 self.assertEqual(tree.reason, "busy")
                 self.assertEqual(branch.action, "keep")
             finally:
