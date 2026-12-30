@@ -147,13 +147,14 @@ class Policy:
         pr = self.hub.pulls.get(name) if self.hub else None
         if pr and pr.state == "open":
             return keep("open")
-        # A lookup by local name cannot rule out PRs on a differently named upstream.
-        if self.hub and upstream and upstream != f"refs/remotes/{self.remote.name}/{name}":
-            return keep("mismatch")
         last, unused = latest(self.path, "refs/heads/" + name)
         if not 0 < last <= self.now:
             return keep("incomplete")
         if pr:
+            # Completion evidence for the local name cannot clear another upstream.
+            # Without a PR, the history policy checks the resolved upstream itself.
+            if upstream and upstream != f"refs/remotes/{self.remote.name}/{name}":
+                return keep("mismatch")
             if not pr.matches(tip, self.hub.heads.get(name, tip), last, self.now):
                 return keep("mismatch")
             if git(self.path, "rev-parse", "--verify", "refs/heads/" + name) != tip:

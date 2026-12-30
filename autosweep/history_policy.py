@@ -57,17 +57,20 @@ def check_upstream(policy, name, upstream, decision):
         if tracking != upstream:
             raise InspectionError("upstream changed")
         if remote == ".":
-            return decision
+            # This lookup does not establish the local upstream's own tracking chain.
+            return keep("incomplete")
         if remote != policy.remote.name or not source.startswith("refs/heads/"):
             raise InspectionError("unknown upstream branch")
         branch = source.removeprefix("refs/heads/")
+        pr = policy.hub.pulls.get(branch)
+        if pr:
+            # Known PR protection also outranks inactivity and a missing server head.
+            return keep("open") if pr.state == "open" else keep("incomplete")
         if branch not in policy.hub.heads:
             return review("gone")
         # The PR check covers local branch names. A head in the inventory
         # alone cannot clear a differently named upstream for automation.
-        if decision.action == "automatic" and (
-            branch not in policy.branches or branch in policy.hub.pulls
-        ):
+        if decision.action == "automatic" and branch not in policy.branches:
             return keep("incomplete")
         return decision
     if not upstream.startswith(f"refs/remotes/{policy.remote.name}/"):
@@ -149,7 +152,9 @@ def integrated_tip(policy, tip, entries, unused):
 def classify_history(policy: Policy, name, tip, upstream, last, unused):
     entries = branch_history(policy, name, tip, last)
     if policy.discard and policy.discard[0] == name:
-        return auto("discarded") if policy.discard[1] == tip else keep("incomplete")
+        if policy.discard[1] != tip:
+            return keep("incomplete")
+        return check_upstream(policy, name, upstream, auto("discarded"))
 
     bases = sorted(set(policy.targets.values()))
     forks = git(policy.path, "merge-base", "--all", tip, *bases).splitlines()

@@ -216,7 +216,8 @@ class TestPullEvidence(Sandbox):
         self.closed.update(totalCount=0, nodes=[])
         self.git("merge", "-q", "--no-ff", "topic", "-m", "merge", when=END)
         self.track("main", self.git("rev-parse", "HEAD"))
-        self.assertEqual(self.decide(), keep("mismatch"))
+        # History still retains it; the tracking reflog cannot establish merge time.
+        self.assertEqual(self.decide(), keep("unknown_date"))
 
     def test_local_reference_changes_during_lookup(self):
         with patch("autosweep.github.api", side_effect=self.responses()):
